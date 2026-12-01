@@ -46,6 +46,8 @@ import {
 } from "lucide-react";
 import type { Factory as FactoryType, Garment, UserProfile } from "@shared/schema";
 
+const SCAN_LIST_KEY = "laundrytrack-scan-list";
+
 interface ScannedItem {
   garmentId: string;
   garment?: Garment;
@@ -65,13 +67,34 @@ export default function ScanPage({ userProfile }: ScanPageProps) {
   const [location, setLocation] = useState<"factory" | "laundry">(
     userProfile?.role === "factory" ? "factory" : "laundry"
   );
-  const [direction, setDirection] = useState<"IN" | "OUT">(
-    (urlDirection as "IN" | "OUT") || "IN"
-  );
-  const [factoryId, setFactoryId] = useState<string>(
-    userProfile?.factoryId || ""
-  );
-  const [scannedItems, setScannedItems] = useState<ScannedItem[]>([]);
+  const [direction, setDirection] = useState<"IN" | "OUT">(() => {
+    // A list kept from before carries on in the direction it was scanned in
+    try {
+      const saved = JSON.parse(localStorage.getItem(SCAN_LIST_KEY) || "null");
+      if (saved?.items?.length && (saved.direction === "IN" || saved.direction === "OUT")) return saved.direction;
+    } catch {}
+    return (urlDirection as "IN" | "OUT") || "IN";
+  });
+  const [factoryId, setFactoryId] = useState<string>(() => {
+    if (userProfile?.factoryId) return userProfile.factoryId;
+    try {
+      const saved = JSON.parse(localStorage.getItem(SCAN_LIST_KEY) || "null");
+      if (saved?.items?.length && typeof saved.factoryId === "string") return saved.factoryId;
+    } catch {}
+    return "";
+  });
+  // The list on screen is kept on this device until the batch is completed or
+  // cleared, so a refresh, a crash or logging in again doesn't lose it
+  const [scannedItems, setScannedItems] = useState<ScannedItem[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(SCAN_LIST_KEY) || "null");
+      if (saved && Array.isArray(saved.items)) {
+        return saved.items.map((i: any) => ({ ...i, timestamp: new Date(i.timestamp) }));
+      }
+    } catch {}
+    return [];
+  });
+  const [loggedOut, setLoggedOut] = useState(false);
   const [scanInput, setScanInput] = useState("");
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
@@ -80,6 +103,19 @@ export default function ScanPage({ userProfile }: ScanPageProps) {
   const { toast } = useToast();
 
   const isAdmin = userProfile?.role === "admin";
+
+  useEffect(() => {
+    try {
+      if (scannedItems.length) {
+        localStorage.setItem(
+          SCAN_LIST_KEY,
+          JSON.stringify({ direction, location, factoryId, items: scannedItems }),
+        );
+      } else {
+        localStorage.removeItem(SCAN_LIST_KEY);
+      }
+    } catch {}
+  }, [scannedItems, direction, location, factoryId]);
 
   useEffect(() => {
     const goOnline = () => setIsOnline(true);
@@ -125,6 +161,14 @@ export default function ScanPage({ userProfile }: ScanPageProps) {
           setPendingCount(await getPendingCount());
           return { garmentId: garmentCode, queued: true, clientScanId: queued.clientScanId };
         }
+        // Logged out (the login ran out): keep the scan on this tablet and send
+        // it automatically once someone logs in again
+        if (err instanceof Error && err.message.startsWith("401")) {
+          const queued = await queueScan(garmentCode, location, direction);
+          setPendingCount(await getPendingCount());
+          setLoggedOut(true);
+          return { garmentId: garmentCode, queued: true, loggedOut: true, clientScanId: queued.clientScanId };
+        }
         throw err;
       }
     },
@@ -137,7 +181,9 @@ export default function ScanPage({ userProfile }: ScanPageProps) {
         garmentId: response.garmentId,
         garment: response.garment,
         status: "success",
-        message: response.queued
+        message: response.loggedOut
+          ? `Logged out — saved on this tablet, sends when you log in again (${direction} at ${location})`
+          : response.queued
           ? `No connection — saved, will send when back online (${direction} at ${location})`
           : response.alreadyScanned
             ? response.message
@@ -224,6 +270,31 @@ export default function ScanPage({ userProfile }: ScanPageProps) {
   });
 
   const canScan = isAdmin ? !!factoryId : true;
+
+  // Scans saved today that aren't in a batch (a list that got lost): offer to
+  // save them as a batch as they are, without scanning them again
+  const looseFactory = isAdmin ? factoryId : userProfile?.factoryId || "";
+  const { data: loose } = useQuery<{ count: number }>({
+    queryKey: ["/api/scans/unbatched", location, direction, looseFactory],
+    queryFn: async () =>
+      (
+        await fetch(
+          `/api/scans/unbatched?location=${location}&direction=${direction}&factoryId=${encodeURIComponent(looseFactory)}`,
+          { credentials: "include" },
+        )
+      ).json(),
+    enabled: !!looseFactory && scannedItems.length === 0 && !loggedOut,
+    refetchInterval: 30000,
+  });
+  const saveLoose = useMutation({
+    mutationFn: async () =>
+      apiRequest("POST", "/api/scans/unbatched/batch", { location, direction, factoryId: looseFactory }),
+    onSuccess: (r: any) => {
+      queryClient.invalidateQueries();
+      toast({ title: "Batch saved", description: `Batch ${r.batchNumber} saved with ${r.totalItems} items.` });
+    },
+    onError: () => toast({ title: "Batch not saved", description: "Please try again.", variant: "destructive" }),
+  });
 
   const handleScan = useCallback((code: string) => {
     if (!code.trim()) return;
@@ -349,6 +420,52 @@ export default function ScanPage({ userProfile }: ScanPageProps) {
           </Badge>
         </div>
       </div>
+
+      {!loggedOut && scannedItems.length === 0 && !!loose?.count && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border-2 border-amber-500 bg-amber-500/10 p-4"
+          data-testid="banner-loose-scans"
+        >
+          <div>
+            <p className="font-bold">
+              {loose.count} scan{loose.count === 1 ? "" : "s"} from today {loose.count === 1 ? "isn't" : "aren't"} in a batch
+            </p>
+            <p className="text-sm">
+              They're saved ({direction === "IN" ? "received IN" : "sent OUT"} at the {location}), but the list was
+              lost before Complete Batch. Save them as a batch now, then carry on scanning.
+            </p>
+          </div>
+          <Button
+            onClick={() => saveLoose.mutate()}
+            disabled={saveLoose.isPending}
+            data-testid="button-save-loose-batch"
+          >
+            {saveLoose.isPending ? "Saving…" : `Save ${loose.count} as a batch`}
+          </Button>
+        </div>
+      )}
+
+      {loggedOut && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border-2 border-destructive bg-destructive/10 p-4"
+          data-testid="banner-logged-out"
+        >
+          <div>
+            <p className="font-bold text-destructive">LOGGED OUT</p>
+            <p className="text-sm">
+              Scans are being saved on this tablet{pendingCount ? ` (${pendingCount} waiting)` : ""}. Log in again and
+              they send by themselves. Your list stays on the screen.
+            </p>
+          </div>
+          <Button
+            variant="destructive"
+            data-testid="button-log-in-again"
+            onClick={() => queryClient.setQueryData<{ isLoggedIn: boolean }>(["/api/factory/session"], { isLoggedIn: false })}
+          >
+            Log in again
+          </Button>
+        </div>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="lg:col-span-2 space-y-4">

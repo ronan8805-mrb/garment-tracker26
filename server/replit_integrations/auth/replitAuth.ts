@@ -28,7 +28,9 @@ export function getSession(): RequestHandler {
 }
 
 function createSession(): RequestHandler {
-  const sessionTtl = 7 * 24 * 60 * 60 * 1000; // 1 week
+  // 30 days, renewed on every request (rolling): a tablet in use every week
+  // stays logged in instead of logging out in the middle of a shift
+  const sessionTtl = 30 * 24 * 60 * 60 * 1000;
   const secret = sessionSecret();
 
   if (process.env.DATABASE_URL) {
@@ -43,6 +45,7 @@ function createSession(): RequestHandler {
       secret,
       store: sessionStore,
       resave: false,
+      rolling: true,
       saveUninitialized: false,
       cookie: {
         httpOnly: true,
@@ -58,6 +61,7 @@ function createSession(): RequestHandler {
     secret,
     store: new MemoryStore({ checkPeriod: sessionTtl }),
     resave: false,
+    rolling: true,
     saveUninitialized: false,
     cookie: {
       httpOnly: true,

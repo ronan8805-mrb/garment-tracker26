@@ -1116,6 +1116,82 @@ export async function registerRoutes(
     }
   });
 
+  // Scans saved today that never got into a batch (the list on screen was lost:
+  // logged out, refreshed, app closed). They can be saved as a batch as they are.
+  const todayLocal = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+  const looseScansToday = async (location: string, direction: string, factoryId: string) => {
+    const [events, garmentsList] = await Promise.all([
+      storage.getScanEventsByDate(todayLocal(), factoryId),
+      storage.getGarments(factoryId),
+    ]);
+    const code = new Map(garmentsList.map((g) => [g.id, g.garmentId]));
+    const ids = new Set<string>();
+    for (const e of events) {
+      if (!e.batchId && e.location === location && e.direction === direction && code.has(e.garmentId)) {
+        ids.add(code.get(e.garmentId)!);
+      }
+    }
+    return Array.from(ids);
+  };
+  const looseParams = (req: any, src: any) => {
+    const location = String(src?.location ?? "");
+    const direction = String(src?.direction ?? "");
+    const factoryId = req.isFactorySession ? req.factoryId : String(src?.factoryId ?? "");
+    if (!SCAN_LOCATIONS.includes(location as any) || !SCAN_DIRECTIONS.includes(direction as any) || !factoryId) return null;
+    if (req.isFactorySession && location !== "factory") return null;
+    return { location, direction, factoryId };
+  };
+
+  app.get("/api/scans/unbatched", isAuthenticatedOrFactory, async (req: any, res) => {
+    try {
+      const p = looseParams(req, req.query);
+      if (!p) return res.status(400).json({ message: "Choose where, which way and the factory" });
+      const garmentIds = await looseScansToday(p.location, p.direction, p.factoryId);
+      res.json({ count: garmentIds.length, garmentIds });
+    } catch (error) {
+      console.error("Error reading loose scans:", error);
+      res.status(500).json({ message: "Failed to read today's scans" });
+    }
+  });
+
+  app.post("/api/scans/unbatched/batch", isAuthenticatedOrFactory, async (req: any, res) => {
+    try {
+      const p = looseParams(req, req.body);
+      if (!p) return res.status(400).json({ message: "Choose where, which way and the factory" });
+      if (!(await storage.getFactory(p.factoryId))) return res.status(404).json({ message: "Factory not found" });
+      const garmentIds = await looseScansToday(p.location, p.direction, p.factoryId);
+      if (!garmentIds.length) return res.status(400).json({ message: "No scans from today are waiting for a batch" });
+      const userId = req.isAdminSession ? "admin" : `factory:${req.factoryId}`;
+      const batchNumber = `BATCH-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      const completedBatch = await storage.createBatchWithScans({
+        batchData: {
+          batchNumber,
+          factoryId: p.factoryId,
+          location: p.location as any,
+          direction: p.direction as any,
+          userId,
+          totalItems: garmentIds.length,
+        },
+        garmentIds,
+        location: p.location as any,
+        direction: p.direction as any,
+        userId,
+      });
+      broadcast(
+        "batch_complete",
+        { batchNumber, totalItems: completedBatch.totalItems, factoryId: p.factoryId, direction: p.direction },
+        p.factoryId,
+      );
+      res.status(201).json({ batchId: completedBatch.id, batchNumber, totalItems: completedBatch.totalItems });
+    } catch (error) {
+      console.error("Error batching loose scans:", error);
+      res.status(500).json({ message: "Failed to save the batch" });
+    }
+  });
+
   // JSON data for in-app report viewing (batch)
   app.get("/api/batches/:id/data", isAuthenticatedOrFactory, async (req: any, res) => {
     try {
